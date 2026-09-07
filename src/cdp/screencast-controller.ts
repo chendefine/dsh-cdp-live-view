@@ -1,9 +1,11 @@
-import type { ScreencastFrameEvent } from './browser-adapter.js';
+import type { CdpSessionAdapter, ScreencastFrameEvent } from './browser-adapter.js';
 import { LatestFrameQueue } from './frame-queue.js';
 import { TargetController } from './target-controller.js';
 import type { ScreencastFrame, ScreencastOptions, TargetKey } from './types.js';
 
 interface ActiveScreencast {
+  /** The session the cast runs on, captured at start: `stop()` must be able to unhook the frame handler even after the target (and with it the controller's session entry) is already gone. */
+  session: CdpSessionAdapter;
   queue: LatestFrameQueue<ScreencastFrame>;
   handler: (payload: unknown) => void;
   sequence: number;
@@ -20,6 +22,7 @@ export class ScreencastController {
     if (existing) return existing.queue;
     const session = await this.#targets.attach(targetKey);
     const active: ActiveScreencast = {
+      session,
       sequence: 0,
       queue: new LatestFrameQueue(),
       handler: () => undefined,
@@ -43,9 +46,9 @@ export class ScreencastController {
       }));
       return active.queue;
     } catch (error) {
+      this.#active.delete(targetKey);
       session.off('Page.screencastFrame', active.handler);
       active.queue.close();
-      this.#active.delete(targetKey);
       throw error;
     }
   }
@@ -55,11 +58,13 @@ export class ScreencastController {
     if (!active) return;
     this.#active.delete(targetKey);
     active.queue.close();
-    try {
-      const session = await this.#targets.session(targetKey);
-      session.off('Page.screencastFrame', active.handler);
-      await session.send('Page.stopScreencast');
-    } catch { /* a destroyed/detached target is already stopped */ }
+    // Clean up through the session captured at start — NOT a controller
+    // lookup, which a remotely closed target has already invalidated (the
+    // v0.1.2 fix). The frame handler must come off regardless, and
+    // Page.stopScreencast gets a best-effort chance that a dead target
+    // simply rejects into silence.
+    active.session.off('Page.screencastFrame', active.handler);
+    await active.session.send('Page.stopScreencast').catch(() => undefined);
   }
 
   async close(): Promise<void> {

@@ -26,11 +26,11 @@ DSH Web (浏览器)                     DSH Host 进程                      外
 
 - 包名：[dsh-sidebar-cdp-browser（npm）](https://www.npmjs.com/package/dsh-sidebar-cdp-browser)
 - 源码：[chendefine/dsh-sidebar-cdp-browser（GitHub）](https://github.com/chendefine/dsh-sidebar-cdp-browser)
-- 版本：0.1.1
+- 版本：0.1.2
 - 许可证：MIT
 - 平台：web（DSH Web GUI）
 - 依赖：[dsh-better-sidebar](https://github.com/omdsh-dev/DSH-better-sidebar) ≥ 0.17.1（**必选 peer**）
-- 测试：87 例 / 17 个规格文件（其中 1 例为需真实 Chromium 的 opt-in 探针，默认跳过）
+- 测试：94 例 / 18 个规格文件（其中 1 例为需真实 Chromium 的 opt-in 探针，默认跳过）
 
 ## 功能简介
 
@@ -271,6 +271,8 @@ Server 下行 `ready` / `response` / `targets.changed` / `target.closed` / `fram
 - **LeaseManager**：同一 target 的 screencast 帧队列同一时刻只有一个消费者，切换 target 先释放旧租约；
 - **TargetRegistry**：target 发现、切换与销毁通知（title 以 `Target.getTargets` 快照为准，1s 轮询；导航后的真实文档标题经同命令补齐）。
 
+**远端关闭 tab**（其他 CDP 操作方关掉正在串流的 tab）是一等生命周期路径（自 v0.1.2 起，由 `tests/remote-close.spec.ts` 覆盖）：registry 标记 target 关闭，所有已连接客户端收到 `target.closed`；清理链（`TargetController.detach` → `ScreencastController.stop` → 帧队列关闭 → 帧泵结束）为尽力而为且绝不 reject —— puppeteer 对已死 session 抛出的 "Session already detached" 被有意吞掉，因为那里一旦冒出未处理的 rejection 会连累宿主进程。同一保证也覆盖"关闭与进行中的 `target.select` 竞态"、以及端点变更时序（连接代先于被弹开的 socket 完成关闭而被销毁）。
+
 ### 安全边界
 
 默认开放的 CDP 能力仅包括：target 生命周期、screencast start/stop/ack、`Input.dispatch*`、`Page.navigate` / `Page.reload` / navigation history。
@@ -321,7 +323,7 @@ src/
     ├── settings.tsx           # 功能设置面板：地址 / 交互开关 / 帧参数行（10 测试）
     ├── i18n.ts                # locale 服务挂接：注册 zh/en 词典 + t()（跟随 DSH 语言偏好）+ 断连原因本地化
     └── locales.ts             # zh/en 词典（键集合强制对齐，5 测试）
-tests/                    # vitest：87 例 / 17 文件（live-probe 为 opt-in 实机探针；live-wiring 起真实回环 HTTP/WS 服务；client-bundle 校验产物身份与纯度）
+tests/                    # vitest：94 例 / 18 文件（live-probe 为 opt-in 实机探针；live-wiring 起真实回环 HTTP/WS 服务；remote-close 以真实 WS 复现远端关 tab 生命周期；client-bundle 校验产物身份与纯度）
 cordis.patch.yml          # bundle 通道的 host 半 insert 行（挂载声明）
 tsdown.config.ts          # 双 bundle 构建（host ESM + client ModuleLoader 注册格式 + 纯度门 + CSS 内联）
 pnpm-workspace.yaml       # pnpm ≥ 11 专属设置（allowBuilds / minimumReleaseAgeExclude）

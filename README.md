@@ -26,11 +26,11 @@ DSH Web (browser)                    DSH host process                   external
 
 - Package: [dsh-sidebar-cdp-browser on npm](https://www.npmjs.com/package/dsh-sidebar-cdp-browser)
 - Source: [chendefine/dsh-sidebar-cdp-browser on GitHub](https://github.com/chendefine/dsh-sidebar-cdp-browser)
-- Version: 0.1.1
+- Version: 0.1.2
 - License: MIT
 - Platform: web (the DSH Web GUI)
 - Depends on: [dsh-better-sidebar](https://github.com/omdsh-dev/DSH-better-sidebar) ≥ 0.17.1 (a **required peer**)
-- Tests: 87 cases / 17 spec files (one is an opt-in probe against a real Chromium, skipped by default)
+- Tests: 94 cases / 18 spec files (one is an opt-in probe against a real Chromium, skipped by default)
 
 ## Features
 
@@ -271,6 +271,8 @@ The server's `ready` / `response` / `targets.changed` / `target.closed` / `frame
 - **LeaseManager**: a target's screencast frame queue has exactly one consumer at a time; switching targets releases the old lease first;
 - **TargetRegistry**: target discovery, switching and destruction notices (titles from the `Target.getTargets` snapshot polled at 1s; the real document title after navigation is fetched through the same command).
 
+**Remote tab closes** (another CDP operator closing the streamed tab) are a first-class lifecycle path (since v0.1.2, covered by `tests/remote-close.spec.ts`): the registry marks the target closed and every attached client receives `target.closed`; the teardown chain (`TargetController.detach` → `ScreencastController.stop` → frame-queue close → pump end) is best-effort and never rejects — puppeteer's "Session already detached" on an already-dead session is swallowed by design, because an unhandled rejection there would take the host process down. The same guarantee covers a close racing an in-flight `target.select`, and the endpoint-change order (connection generation disposed before the bounced sockets finish closing).
+
 ### Security boundary
 
 The CDP capabilities open by default: target lifecycle, screencast start/stop/ack, `Input.dispatch*`, `Page.navigate` / `Page.reload` / navigation history.
@@ -321,7 +323,7 @@ src/
     ├── settings.tsx           # the gear settings panel: address / interactive switch / frame rows (10 tests)
     ├── i18n.ts                # locale wiring: register zh/en dicts + t() (follows the DSH preference) + close-reason localization
     └── locales.ts             # zh/en dictionaries (key sets enforced equal, 5 tests)
-tests/                    # vitest: 87 cases / 17 files (live-probe is the opt-in real-Chromium probe; live-wiring spins real loopback HTTP/WS servers; client-bundle verifies the built artifact's identity & purity)
+tests/                    # vitest: 94 cases / 18 files (live-probe is the opt-in real-Chromium probe; live-wiring spins real loopback HTTP/WS servers; remote-close replays the remotely-closed-tab lifecycle over real WS sockets; client-bundle verifies the built artifact's identity & purity)
 cordis.patch.yml          # the bundle channel's host-half insert row (mount declaration)
 tsdown.config.ts          # dual-bundle build (host ESM + client ModuleLoader format + purity gate + CSS inlining)
 pnpm-workspace.yaml       # pnpm ≥ 11-only settings (allowBuilds / minimumReleaseAgeExclude)

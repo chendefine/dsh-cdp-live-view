@@ -63,6 +63,14 @@ export class CdpLiveSession implements LiveCdpSession {
     ws.on('close', () => { this.#sockets.delete(ws) })
     const managed = await this.#endpoints.get()
     const { manager, generation } = managed
+    // Pin this generation's collaborators while it is guaranteed connected
+    // (v0.1.2): an endpoint settings change disposes the manager BEFORE the
+    // bounced clients' sockets finish closing, and the #require-backed
+    // getters (screencast/targets/input) would then throw "unavailable
+    // while closed" from inside the fire-and-forget cleanup below. The
+    // concrete controllers' teardown methods stay safe on a disposed
+    // generation.
+    const { registry, leases, screencast, targets } = manager
 
     const sendJson = (message: Parameters<typeof encodeServerMessage>[0]): void => {
       if (ws.readyState === ws.OPEN) ws.send(encodeServerMessage(message))
@@ -78,20 +86,14 @@ export class CdpLiveSession implements LiveCdpSession {
 
     const sendTargets = (): void => sendJson({ v: PROTOCOL_VERSION, type: 'targets.changed', targets: manager.registry.list() })
     const onTargetsChanged = (): void => sendTargets()
-    const onTargetClosed = (target: { key: TargetKey }): void => {
-      sendJson({ v: PROTOCOL_VERSION, type: 'target.closed', targetKey: target.key, reason: 'target closed' })
-      if (selected === target.key) selected = undefined
-    }
-    manager.registry.on('changed', onTargetsChanged)
-    manager.registry.on('closed', onTargetClosed)
 
     const stopSelected = async (): Promise<void> => {
       const key = selected
       selected = undefined
       if (key === undefined) return
-      manager.leases.revokeOwner(owner)
-      await manager.screencast.stop(key).catch(() => undefined)
-      await manager.targets.detach(key).catch(() => undefined)
+      leases.revokeOwner(owner)
+      await screencast.stop(key).catch(() => undefined)
+      await targets.detach(key).catch(() => undefined)
       await framePump?.catch(() => undefined)
       framePump = undefined
     }
@@ -99,43 +101,71 @@ export class CdpLiveSession implements LiveCdpSession {
     const startTarget = async (key: TargetKey): Promise<void> => {
       if (selected === key && framePump !== undefined) return
       await stopSelected()
-      manager.registry.resolve(key)
-      manager.leases.acquire(key, owner, 60_000)
+      registry.resolve(key)
+      leases.acquire(key, owner, 60_000)
       selected = key
-      // Resolved per start (not per plugin load): the UI frame overrides are
-      // read through the source, so a settings commit reaches the next
-      // screencast after the reconnect nudge it triggers.
-      const frame = this.frameConfig
-      const queue = await manager.screencast.start(key, {
-        format: 'jpeg',
-        quality: frame.frameQuality,
-        maxWidth: frame.frameMaxWidth,
-        maxHeight: frame.frameMaxHeight,
-        everyNthFrame: frame.frameEveryNth,
-      })
-      framePump = (async () => {
-        for await (const frame of queue) {
-          if (closed || selected !== key || ws.readyState !== ws.OPEN) return
-          if (ws.bufferedAmount > this.#config.bufferedAmountHardLimit) {
-            ws.close(1013, 'client backpressure limit exceeded')
-            return
+      try {
+        // Resolved per start (not per plugin load): the UI frame overrides are
+        // read through the source, so a settings commit reaches the next
+        // screencast after the reconnect nudge it triggers.
+        const frame = this.frameConfig
+        const queue = await screencast.start(key, {
+          format: 'jpeg',
+          quality: frame.frameQuality,
+          maxWidth: frame.frameMaxWidth,
+          maxHeight: frame.frameMaxHeight,
+          everyNthFrame: frame.frameEveryNth,
+        })
+        framePump = (async () => {
+          for await (const frame of queue) {
+            if (closed || selected !== key || ws.readyState !== ws.OPEN) return
+            if (ws.bufferedAmount > this.#config.bufferedAmountHardLimit) {
+              ws.close(1013, 'client backpressure limit exceeded')
+              return
+            }
+            if (ws.bufferedAmount > this.#config.bufferedAmountSoftLimit) continue
+            const bytes = Buffer.from(frame.data, 'base64')
+            sendJson({
+              v: PROTOCOL_VERSION,
+              type: 'screencast.frameMeta',
+              targetKey: frame.targetKey,
+              sequence: frame.sequence,
+              metadata: frame.metadata as unknown as Record<string, unknown>,
+              mimeType: 'image/jpeg',
+              byteLength: bytes.byteLength,
+              receivedAt: frame.receivedAt,
+            })
+            if (ws.readyState === ws.OPEN) ws.send(bytes, { binary: true })
           }
-          if (ws.bufferedAmount > this.#config.bufferedAmountSoftLimit) continue
-          const bytes = Buffer.from(frame.data, 'base64')
-          sendJson({
-            v: PROTOCOL_VERSION,
-            type: 'screencast.frameMeta',
-            targetKey: frame.targetKey,
-            sequence: frame.sequence,
-            metadata: frame.metadata as unknown as Record<string, unknown>,
-            mimeType: 'image/jpeg',
-            byteLength: bytes.byteLength,
-            receivedAt: frame.receivedAt,
-          })
-          if (ws.readyState === ws.OPEN) ws.send(bytes, { binary: true })
-        }
-      })()
+        })()
+        // The pump is a background loop parked on the frame queue; whatever
+        // rejects inside it (a dead target's queue teardown, socket races)
+        // must end it quietly instead of surfacing later on this floating
+        // promise as an unhandled rejection.
+        framePump.catch(() => undefined)
+      } catch (error) {
+        // A target that died mid-start must not leave a phantom selection
+        // behind: the next select would short-circuit against stale state.
+        if (selected === key) selected = undefined
+        throw error
+      }
     }
+
+    /**
+     * The remotely-closed-tab path (leak fixed in v0.1.2). The teardown
+     * below MUST go through stopSelected() rather than just clearing
+     * `selected`: clearing alone strands the screencast entry, the frame
+     * queue, and the parked pump forever, because every later cleanup only
+     * acts on what is selected. stopSelected() reads `selected` before
+     * clearing it, so calling it here while this socket still owns the key
+     * releases everything. It never rejects, so fire-and-forget is safe.
+     */
+    const onTargetClosed = (target: { key: TargetKey }): void => {
+      sendJson({ v: PROTOCOL_VERSION, type: 'target.closed', targetKey: target.key, reason: 'target closed' })
+      if (selected === target.key) void stopSelected()
+    }
+    manager.registry.on('changed', onTargetsChanged)
+    manager.registry.on('closed', onTargetClosed)
 
     // The single endpoint is fully operator-controlled from the web UI: the
     // only remaining gate is the session's own mode (observe vs interactive).

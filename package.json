@@ -1,6 +1,6 @@
 {
   "name": "dsh-sidebar-cdp-browser",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "DSH better-sidebar plugin for secure Chromium CDP live viewing and control.",
   "type": "module",
   "license": "MIT",

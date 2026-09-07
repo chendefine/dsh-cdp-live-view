@@ -20,7 +20,14 @@ export class TargetController extends EventEmitter {
     const current = this.#sessions.get(key);
     if (current) return current;
     const pending = this.#registry.resolve(key).createSession().then((session) => {
-      this.#registry.markAttached(key, true);
+      try {
+        this.#registry.markAttached(key, true);
+      } catch (error) {
+        // The target died between createSession() and the mark: hand the
+        // just-obtained session back before surfacing the close.
+        void session.detach().catch(() => undefined);
+        throw error;
+      }
       this.emit('attached', key, session);
       return session;
     }).catch((error) => {
@@ -41,16 +48,25 @@ export class TargetController extends EventEmitter {
     return operation(await this.attach(key));
   }
 
+  /**
+   * Best-effort teardown (the v0.1.2 fix for the remotely-closed-tab
+   * crash): once this resolves, the controller no longer tracks a session
+   * for `key`. A target the remote browser already tore down rejects the
+   * pending attach — or the session's own detach() — and both mean the
+   * teardown goal is ALREADY met, so they are swallowed here. Never
+   * rejecting is what makes the fire-and-forget detach from the registry's
+   * 'closed' event safe: a rejection there would surface as an unhandled
+   * rejection and take the host process down with it.
+   */
   async detach(key: TargetKey): Promise<void> {
     const pending = this.#sessions.get(key);
     if (!pending) return;
     this.#sessions.delete(key);
-    try { await (await pending).detach(); }
-    finally {
-      const descriptor = this.#registry.describe(key);
-      if (descriptor !== undefined && descriptor.lifecycle !== 'closed') this.#registry.markAttached(key, false);
-      this.emit('detached', key);
-    }
+    const session = await pending.catch(() => undefined);
+    if (session !== undefined) await session.detach().catch(() => undefined);
+    const descriptor = this.#registry.describe(key);
+    if (descriptor !== undefined && descriptor.lifecycle !== 'closed') this.#registry.markAttached(key, false);
+    this.emit('detached', key);
   }
 
   async close(): Promise<void> {
